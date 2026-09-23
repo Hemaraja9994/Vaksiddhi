@@ -3,14 +3,17 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-// The Gemini API key is deliberately NOT injected here: AI calls go through
-// the /api/gemini serverless function so the key never reaches the browser.
+// Speech analysis runs entirely in the browser (see src/lib/speech), so no API
+// keys or server functions are needed.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),
     },
+  },
+  worker: {
+    format: 'es',
   },
   build: {
     rollupOptions: {

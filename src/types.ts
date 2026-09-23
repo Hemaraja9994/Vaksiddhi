@@ -107,6 +107,7 @@ export interface DDKData {
   count: number;
   seconds: number;
   rate: number;
+  regularityCv?: number; // coefficient of variation of syllable intervals (%)
 }
 
 export type FDASectionId = 'reflex' | 'respiration' | 'lips' | 'jaw' | 'palate' | 'laryngeal' | 'tongue' | 'intelligibility';

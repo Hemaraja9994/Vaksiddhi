@@ -68,8 +68,13 @@ import {
 import jsPDF from 'jspdf';
 import html2canvas from 'html2canvas';
 
-import { generateContent, GenAIType } from './services/gemini';
-import { blobToWavBase64 } from './lib/audio';
+import { encodeWav } from './lib/audio';
+import { PcmRecorder } from './lib/speech/recorder';
+import { prepareAudio, analyzeVoiceSample, analyzeDdkSample, transcribe, type PreparedAudio } from './lib/speech/client';
+import {
+  voiceFindings, fluencyFindings, buildSummary, scoreAgainstTarget, articulationNote, ddkNote, fmt,
+  KNOWN_TARGETS, type SpeechAnalysisResult, type Finding
+} from './lib/speech/interpret';
 import { 
   auth, 
   db, 
@@ -843,12 +848,15 @@ export default function App() {
     }), {});
   });
   const [recordingTime, setRecordingTime] = useState(0);
-  const [aiResult, setAiResult] = useState<any>(null);
+  const [aiResult, setAiResult] = useState<SpeechAnalysisResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisStatus, setAnalysisStatus] = useState('');
+  const [aiTask, setAiTask] = useState('Conversation');
+  const [lastRecordingUrl, setLastRecordingUrl] = useState<string | null>(null);
   const [stimulusImage, setStimulusImage] = useState<'cookie' | 'park'>('cookie');
   const timerRef = useRef<NodeJS.Timeout | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const recorderRef = useRef<PcmRecorder | null>(null);
+  const recordingTargetRef = useRef<{ ddkIdx: number | null; phoneme: string | null; tab: string }>({ ddkIdx: null, phoneme: null, tab: '' });
 
   useEffect(() => {
     return () => {
@@ -857,43 +865,11 @@ export default function App() {
   }, []);
 
   const startRecording = async (ddkIdx: number | null = null, articulationPhoneme: string | null = null) => {
-    if (!user) {
-      alert('Please sign in with Google to use AI speech analysis.');
-      return;
-    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = async () => {
-        stream.getTracks().forEach(track => track.stop());
-        const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
-        let base64Audio: string;
-        try {
-          base64Audio = await blobToWavBase64(audioBlob);
-        } catch (err) {
-          console.error("Could not decode recording:", err);
-          alert("Could not process the recording. Please try recording again.");
-          return;
-        }
-        if (ddkIdx !== null) {
-          await handleDdkAnalyze(base64Audio, ddkIdx);
-        } else if (articulationPhoneme !== null) {
-          await handleArticulationAnalyze(base64Audio, articulationPhoneme);
-        } else {
-          await handleAnalyze(base64Audio);
-        }
-      };
-
-      mediaRecorder.start();
+      const recorder = new PcmRecorder();
+      await recorder.start();
+      recorderRef.current = recorder;
+      recordingTargetRef.current = { ddkIdx, phoneme: articulationPhoneme, tab: activeTab };
       setIsRecording(true);
       setRecordingDdkIdx(ddkIdx);
       setRecordingArticulationPhoneme(articulationPhoneme);
@@ -907,211 +883,204 @@ export default function App() {
     }
   };
 
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      setRecordingDdkIdx(null);
-      setRecordingArticulationPhoneme(null);
-      if (timerRef.current) clearInterval(timerRef.current);
+  const stopRecording = async () => {
+    const recorder = recorderRef.current;
+    if (!recorder || !isRecording) return;
+    recorderRef.current = null;
+    setIsRecording(false);
+    setRecordingDdkIdx(null);
+    setRecordingArticulationPhoneme(null);
+    if (timerRef.current) clearInterval(timerRef.current);
+
+    const { ddkIdx, phoneme, tab } = recordingTargetRef.current;
+    let audio: PreparedAudio;
+    try {
+      const recorded = await recorder.stop();
+      if (recorded.samples.length < recorded.sampleRate * 0.5) {
+        alert("The recording was too short. Please record at least one second.");
+        return;
+      }
+      audio = await prepareAudio(recorded);
+      setLastRecordingUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(encodeWav(recorded.samples, recorded.sampleRate));
+      });
+    } catch (err) {
+      console.error("Could not process recording:", err);
+      alert("Could not process the recording. Please try again.");
+      return;
+    }
+
+    if (ddkIdx !== null) {
+      await handleDdkAnalyze(audio, ddkIdx);
+    } else if (phoneme !== null) {
+      await handleArticulationAnalyze(audio, phoneme);
+    } else {
+      await handleAnalyze(audio, tab);
     }
   };
 
-  const handleArticulationAnalyze = async (base64Audio: string, phoneme: string) => {
+  const transcribeWithStatus = (audio: PreparedAudio) => {
+    setAnalysisStatus('Transcribing speech...');
+    return transcribe(audio, selectedLanguage, percent => {
+      setAnalysisStatus(percent < 100
+        ? `Downloading speech recognition model (first use only)... ${Math.round(percent)}%`
+        : 'Transcribing speech...');
+    });
+  };
+
+  const handleArticulationAnalyze = async (audio: PreparedAudio, phoneme: string) => {
     setIsAnalyzing(true);
     setAnalyzingArticulationPhoneme(phoneme);
     try {
       const stimuli = ARTICULATION_STIMULI[selectedLanguage][phoneme] || { initial: '-', medial: '-', final: '-' };
-      
-      const responseText = await generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            parts: [
-              { text: `Analyze this clinical articulation test recording for the phoneme "${phoneme}". 
-              The patient was asked to say these words:
-              - Initial: "${stimuli.initial}"
-              - Medial: "${stimuli.medial}"
-              - Final: "${stimuli.final}"
-              
-              For each position, determine if the production was:
-              - "correct"
-              - "incorrect" (substitution or omission)
-              - "distorted" (imprecise but recognizable)
-              - "not-tested" (if the word was not attempted)
-              
-              Return as JSON with "initial", "medial", and "final" statuses, and a "notes" field summarizing the specific error types (e.g., "Substitution of /p/ with /b/ in initial position").` } ,
-              { inlineData: { data: base64Audio, mimeType: "audio/wav" } }
-            ]
-          }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: GenAIType.OBJECT,
-            properties: {
-              initial: { type: GenAIType.STRING, enum: Object.values(ArticulationStatus) },
-              medial: { type: GenAIType.STRING, enum: Object.values(ArticulationStatus) },
-              final: { type: GenAIType.STRING, enum: Object.values(ArticulationStatus) },
-              notes: { type: GenAIType.STRING }
-            },
-            required: ["initial", "medial", "final", "notes"]
-          }
-        }
-      });
-
-      const result = JSON.parse(responseText);
+      const transcript = await transcribeWithStatus(audio);
       setArticulationData(prev => ({
         ...prev,
         [phoneme]: {
-          initial: result.initial as ArticulationStatus,
-          medial: result.medial as ArticulationStatus,
-          final: result.final as ArticulationStatus,
-          notes: result.notes
+          ...prev[phoneme],
+          notes: articulationNote(stimuli, transcript, selectedLanguage)
         }
       }));
     } catch (err) {
-      console.error("Articulation AI Analysis failed:", err);
-      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
+      console.error("Articulation analysis failed:", err);
+      alert(`Speech recognition failed: ${err instanceof Error ? err.message : err}`);
     } finally {
       setIsAnalyzing(false);
       setAnalyzingArticulationPhoneme(null);
+      setAnalysisStatus('');
     }
   };
 
-  const handleDdkAnalyze = async (base64Audio: string, idx: number) => {
+  const handleDdkAnalyze = async (audio: PreparedAudio, idx: number) => {
     setIsAnalyzing(true);
     setAnalyzingDdkIdx(idx);
+    setAnalysisStatus('Counting syllables...');
     try {
-      const task = ddkData[idx].task;
-      const responseText = await generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            parts: [
-              { text: `Analyze this clinical DDK (Diadochokinetic) task recording for the task "${task}". 
-              1. Count how many times the patient repeated the target syllable(s) clearly.
-              2. Determine the total duration of the repetitions in seconds.
-              Return as JSON with "count" (number) and "seconds" (number).` },
-              { inlineData: { data: base64Audio, mimeType: "audio/wav" } }
-            ]
-          }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: GenAIType.OBJECT,
-            properties: {
-              count: { type: GenAIType.NUMBER },
-              seconds: { type: GenAIType.NUMBER }
-            },
-            required: ["count", "seconds"]
-          }
-        }
-      });
-
-      const result = JSON.parse(responseText);
-      const newDdk = [...ddkData];
-      newDdk[idx].count = result.count;
-      newDdk[idx].seconds = result.seconds;
-      newDdk[idx].rate = result.seconds > 0 ? Number((result.count / result.seconds).toFixed(2)) : 0;
-      setDdkData(newDdk);
+      const result = await analyzeDdkSample(audio);
+      if (result.count === 0) {
+        alert("No syllables were detected. Check the microphone and record again.");
+        return;
+      }
+      setDdkData(prev => prev.map((row, i) => {
+        if (i !== idx) return row;
+        const updated: DDKData = {
+          ...row,
+          count: result.count,
+          seconds: Number(result.activeSec.toFixed(2)),
+          rate: Number(result.rate.toFixed(2)),
+        };
+        if (result.intervalCv !== null) updated.regularityCv = Number(result.intervalCv.toFixed(1));
+        else delete updated.regularityCv;
+        return updated;
+      }));
     } catch (err) {
-      console.error("DDK AI Analysis failed:", err);
-      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
+      console.error("DDK analysis failed:", err);
+      alert(`DDK analysis failed: ${err instanceof Error ? err.message : err}`);
     } finally {
       setIsAnalyzing(false);
       setAnalyzingDdkIdx(null);
+      setAnalysisStatus('');
     }
   };
 
-  const handleAnalyze = async (base64Audio: string) => {
+  const handleAnalyze = async (audio: PreparedAudio, tab: string) => {
+    // Phonation tasks get voice measures only; connected speech is also
+    // transcribed and analysed for rate and pauses.
+    const task = tab === 'phonatory' ? 'Phonation /a/' : tab === 'elicitation' ? 'Picture description' : aiTask;
+    const sustained = task.startsWith('Phonation');
     setIsAnalyzing(true);
+    setAnalysisStatus('Measuring acoustic parameters...');
     try {
-      const responseText = await generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            parts: [
-              { text: `Analyze this clinical speech sample for dysarthria and articulation disorders. 
-              Provide a detailed assessment including:
-              1. Transcription of the speech.
-              2. Percentage Consonant Correct (PCC).
-              3. Granular Phonological Error Analysis: For each error, identify the target phoneme, the actual production (substitution/omission), and the specific error type:
-                 - "substitution": replacing one phoneme with another
-                 - "omission": deleting a phoneme
-                 - "distortion": imprecise production (e.g., lateralized /s/)
-                 - "addition": adding an extra phoneme
-              4. Acoustic metrics: Jitter (%), Shimmer (dB), HNR (dB), and Fundamental Frequency (F0 in Hz).
-              
-              Return the results strictly as a JSON object.` },
-              { inlineData: { data: base64Audio, mimeType: "audio/wav" } }
-            ]
-          }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: GenAIType.OBJECT,
-            properties: {
-              transcription: { type: GenAIType.STRING },
-              pcc: { type: GenAIType.NUMBER },
-              errors: { 
-                type: GenAIType.ARRAY, 
-                items: { 
-                  type: GenAIType.OBJECT,
-                  properties: {
-                    phoneme: { type: GenAIType.STRING },
-                    substitution: { type: GenAIType.STRING },
-                    type: { type: GenAIType.STRING }
-                  }
-                } 
-              },
-              phonation_metrics: {
-                type: GenAIType.OBJECT,
-                properties: {
-                  jitter: { type: GenAIType.STRING },
-                  shimmer: { type: GenAIType.STRING },
-                  hnr: { type: GenAIType.STRING },
-                  f0: { type: GenAIType.STRING }
-                }
-              }
-            }
-          }
-        }
-      });
-
-      const result = JSON.parse(responseText);
+      const { voice, fluency } = await analyzeVoiceSample(audio, !sustained);
+      const transcription = sustained ? null : await transcribeWithStatus(audio);
+      const intelligibility = transcription !== null && selectedLanguage === 'English'
+        ? scoreAgainstTarget(transcription, task)
+        : null;
+      const age = patientInfo.age.trim() ? Number(patientInfo.age) : null;
+      const findings = [
+        ...voiceFindings(voice, { gender: patientInfo.gender, age: Number.isFinite(age) ? age : null, sustained }),
+        ...(fluency ? fluencyFindings(fluency) : []),
+      ];
+      const result: SpeechAnalysisResult = {
+        task,
+        language: selectedLanguage,
+        voice,
+        fluency,
+        transcription,
+        intelligibility,
+        findings,
+        summary: buildSummary(findings, intelligibility, sustained),
+      };
       setAiResult(result);
-      
-      // Update phonatory data if metrics are present
-      if (result.phonation_metrics) {
+
+      if (sustained) {
         setPhonatoryData(prev => ({
           ...prev,
           acousticParameters: {
-            jitter: result.phonation_metrics.jitter || prev.acousticParameters.jitter,
-            shimmer: result.phonation_metrics.shimmer || prev.acousticParameters.shimmer,
-            hnr: result.phonation_metrics.hnr || prev.acousticParameters.hnr,
-            f0: result.phonation_metrics.f0 || prev.acousticParameters.f0
+            f0: fmt(voice.f0Mean, 1),
+            jitter: fmt(voice.jitterLocalPct, 2),
+            shimmer: fmt(voice.shimmerLocalDb, 2),
+            hnr: fmt(voice.hnrDb, 1),
           }
         }));
       }
-
-      // Update elicitation data
-      setElicitationData(prev => ({
-        ...prev,
-        transcription: result.transcription || prev.transcription,
-        pcc: result.pcc || prev.pcc,
-        errors: result.errors || prev.errors
-      }));
-
+      if (transcription !== null) {
+        setElicitationData(prev => ({ ...prev, transcription }));
+      }
     } catch (err) {
-      console.error("AI Analysis failed:", err);
-      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
+      console.error("Speech analysis failed:", err);
+      alert(`Speech analysis failed: ${err instanceof Error ? err.message : err}`);
     } finally {
       setIsAnalyzing(false);
+      setAnalysisStatus('');
     }
   };
+
+  const renderFindingsList = (findings: Finding[]) => (
+    <div className="divide-y divide-slate-100">
+      {findings.map(f => (
+        <div key={f.label} className="py-3 flex flex-col sm:flex-row sm:items-start gap-1 sm:gap-4">
+          <span className="text-xs font-bold text-slate-400 uppercase tracking-wider sm:w-40 shrink-0 pt-0.5">{f.label}</span>
+          <div className="flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-bold text-slate-800 font-mono">{f.value}</span>
+              {f.status !== 'info' && (
+                <span className={cn(
+                  "px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider",
+                  f.status === 'within' ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"
+                )}>
+                  {f.status === 'within' ? 'Within range' : 'Outside range'}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">{f.note}</p>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
+  const renderAnalysisProgress = (fallback: string) => (
+    <div className="flex items-center gap-4 p-6 bg-indigo-50 rounded-2xl border border-indigo-100">
+      <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin shrink-0" />
+      <p className="text-sm font-bold text-indigo-900">{analysisStatus || fallback}</p>
+    </div>
+  );
+
+  const renderRecordingPlayback = () => lastRecordingUrl && (
+    <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+      <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Last recording</span>
+      <audio controls src={lastRecordingUrl} className="w-full sm:flex-1 h-10" />
+      <a
+        href={lastRecordingUrl}
+        download={`vaksiddhi-${(patientInfo.name || 'sample').replace(/\s+/g, '_')}-${new Date().toISOString().slice(0, 10)}.wav`}
+        className="text-xs font-bold text-indigo-600 hover:underline"
+      >
+        Download WAV
+      </a>
+    </div>
+  );
 
   const saveRecord = async () => {
     if (!validatePatientInfo()) {
@@ -1825,22 +1794,23 @@ export default function App() {
             ))}
           </div>
 
+          <p className="mt-4 text-xs text-slate-500">
+            Ask the patient to sustain /a/ at a comfortable pitch and loudness for 3–5 seconds, about 15 cm from the microphone, in a quiet room.
+          </p>
+
           {isAnalyzing && analyzingDdkIdx === null && (
-            <div className="mt-8 p-6 bg-indigo-50 rounded-2xl border border-indigo-100 flex items-center gap-4">
-              <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-              <p className="text-sm font-bold text-indigo-900">AI is extracting acoustic parameters from sample...</p>
-            </div>
+            <div className="mt-8">{renderAnalysisProgress('Measuring acoustic parameters...')}</div>
           )}
 
-          {aiResult && activeTab === 'phonatory' && (
-            <div className="mt-8 p-6 bg-white rounded-2xl border border-slate-100 shadow-sm">
-              <h4 className="text-sm font-bold text-slate-800 mb-4 flex items-center gap-2">
+          {aiResult && aiResult.task.startsWith('Phonation') && activeTab === 'phonatory' && !isAnalyzing && (
+            <div className="mt-8 p-6 bg-white rounded-2xl border border-slate-100 shadow-sm space-y-4">
+              <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
                 <Info size={16} className="text-indigo-500" />
-                AI Voice Analysis Findings
+                Voice Analysis Findings
               </h4>
-              <div className="text-sm text-slate-600 leading-relaxed whitespace-pre-wrap">
-                {typeof aiResult === 'string' ? aiResult : JSON.stringify(aiResult, null, 2)}
-              </div>
+              {renderFindingsList(aiResult.findings)}
+              <p className="text-sm text-slate-600 leading-relaxed">{aiResult.summary}</p>
+              {renderRecordingPlayback()}
             </div>
           )}
         </Card>
@@ -2040,38 +2010,44 @@ export default function App() {
           <div className="space-y-6">
             <div className="grid grid-cols-2 gap-4">
               <div className="p-4 rounded-2xl bg-indigo-50 border border-indigo-100 text-center">
-                <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest mb-1">PCC Score</p>
-                <p className="text-2xl font-black text-indigo-600 font-mono">
-                  {aiResult?.pcc ? `${aiResult.pcc}%` : '--%'}
-                </p>
+                <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest mb-1">PCC Score (%)</p>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={elicitationData.pcc || ''}
+                  placeholder="--"
+                  onChange={e => setElicitationData(prev => ({ ...prev, pcc: Math.max(0, Math.min(100, Number(e.target.value))) }))}
+                  className="w-24 text-center text-2xl font-black text-indigo-600 font-mono bg-transparent border-b border-indigo-200 focus:outline-none focus:border-indigo-500"
+                />
+                <p className="text-[10px] text-indigo-400 mt-1">Clinician-scored</p>
               </div>
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 text-center">
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Error Count</p>
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">Speaking Rate</p>
                 <p className="text-2xl font-black text-slate-800 font-mono">
-                  {aiResult?.errors?.length || 0}
+                  {aiResult?.fluency ? fmt(aiResult.fluency.speechRate, 1) : '--'}
                 </p>
+                <p className="text-[10px] text-slate-400 mt-1">syllables / second</p>
               </div>
             </div>
 
             <div className="p-6 rounded-2xl border border-slate-100 min-h-[200px]">
-              <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">Transcription & Error Annotation</h4>
+              <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">Automatic Transcription</h4>
               {isAnalyzing && analyzingDdkIdx === null ? (
-                <div className="flex flex-col items-center justify-center h-32 gap-3">
-                  <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-                  <p className="text-xs font-bold text-slate-500">AI is transcribing and identifying phonological errors...</p>
-                </div>
-              ) : aiResult ? (
+                renderAnalysisProgress('Transcribing speech...')
+              ) : elicitationData.transcription ? (
                 <div className="space-y-4">
-                  <p className="text-sm text-slate-700 leading-relaxed italic">
-                    "{aiResult.transcription || 'Sample transcribed successfully.'}"
+                  <textarea
+                    value={elicitationData.transcription}
+                    onChange={e => setElicitationData(prev => ({ ...prev, transcription: e.target.value }))}
+                    rows={5}
+                    className="w-full text-sm text-slate-700 leading-relaxed italic bg-slate-50 rounded-xl p-3 border border-slate-100 focus:outline-none focus:border-indigo-300"
+                  />
+                  <p className="text-[10px] text-slate-400">
+                    Speech recognition tends to "correct" misarticulated words. Listen back and edit the transcript before scoring PCC.
                   </p>
-                  <div className="flex flex-wrap gap-2">
-                    {aiResult.errors?.map((err: any, i: number) => (
-                      <span key={i} className="px-2 py-1 bg-red-50 text-red-600 rounded text-[10px] font-bold border border-red-100">
-                        {err.phoneme} → {err.substitution} ({err.type})
-                      </span>
-                    ))}
-                  </div>
+                  {aiResult?.fluency && renderFindingsList(fluencyFindings(aiResult.fluency))}
+                  {renderRecordingPlayback()}
                 </div>
               ) : (
                 <div className="flex flex-col items-center justify-center h-32 text-slate-300">
@@ -2138,7 +2114,17 @@ export default function App() {
                       }}
                     />
                   </td>
-                  <td className="py-4 font-mono font-bold text-slate-700">{item.rate}</td>
+                  <td className="py-4">
+                    <span className="font-mono font-bold text-slate-700">{item.rate}</span>
+                    {item.regularityCv !== undefined && (
+                      <span className="block text-[10px] text-slate-400">Rhythm CV {item.regularityCv}%</span>
+                    )}
+                    {item.rate > 0 && ddkNote({ count: item.count, rate: item.rate, intervalCv: item.regularityCv ?? null, startSec: 0, endSec: 0, activeSec: item.seconds, peakTimes: [] }) && (
+                      <span className="block text-[10px] font-bold text-amber-600">
+                        {ddkNote({ count: item.count, rate: item.rate, intervalCv: item.regularityCv ?? null, startSec: 0, endSec: 0, activeSec: item.seconds, peakTimes: [] })}
+                      </span>
+                    )}
+                  </td>
                   <td className="py-4">
                     <button 
                       onClick={() => isRecording && recordingDdkIdx === idx ? stopRecording() : startRecording(idx)}
@@ -2167,13 +2153,18 @@ export default function App() {
             </tbody>
           </table>
         </div>
+        <p className="mt-4 text-xs text-slate-500">
+          Press the microphone, have the patient repeat the syllable as fast and evenly as possible for about 5 seconds, then press stop.
+          Syllables are counted automatically from the recording; adjust the numbers if needed.
+        </p>
+        {analyzingDdkIdx !== null && <div className="mt-4">{renderAnalysisProgress('Counting syllables...')}</div>}
       </Card>
     </div>
   );
 
   const renderAIAnalysis = () => (
     <div className="space-y-6">
-      <SectionTitle>AI-Powered Speech Analysis</SectionTitle>
+      <SectionTitle>Speech Analysis</SectionTitle>
       <Card className="bg-gradient-to-br from-indigo-50 to-white">
         <div className="flex flex-col items-center justify-center py-12 space-y-6">
           <div className={cn(
@@ -2188,7 +2179,7 @@ export default function App() {
               {isRecording ? "Recording Sample..." : "Ready to Record"}
             </h3>
             <p className="text-slate-500 mt-1">
-              {isRecording ? `Duration: ${recordingTime}s` : "Select a task and press record"}
+              {isRecording ? `Duration: ${recordingTime}s` : `Task: ${aiTask}. Select a task and press record.`}
             </p>
           </div>
 
@@ -2212,75 +2203,84 @@ export default function App() {
 
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 w-full max-w-2xl">
             {['Phonation /a/', 'Phonation /i/', 'Phonation /u/', 'Rainbow Passage', 'Counting 1-20', 'Conversation'].map(task => (
-              <button key={task} className="px-4 py-2 text-xs font-bold border border-indigo-200 rounded-lg hover:bg-indigo-50 text-indigo-700 transition-colors">
+              <button
+                key={task}
+                onClick={() => setAiTask(task)}
+                disabled={isRecording}
+                className={cn(
+                  "px-4 py-2 text-xs font-bold border rounded-lg transition-colors",
+                  aiTask === task
+                    ? "bg-indigo-600 border-indigo-600 text-white"
+                    : "border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+                )}
+              >
                 {task}
               </button>
             ))}
           </div>
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-bold text-slate-500 uppercase">Transcription language:</label>
+            <select
+              className="bg-white border border-indigo-200 rounded px-2 py-1 text-xs font-bold text-indigo-800"
+              value={selectedLanguage}
+              onChange={e => setSelectedLanguage(e.target.value)}
+              disabled={isRecording}
+            >
+              {Object.keys(ARTICULATION_STIMULI).map(lang => (
+                <option key={lang} value={lang}>{lang}</option>
+              ))}
+            </select>
+          </div>
+          {KNOWN_TARGETS[aiTask] && (
+            <p className="max-w-2xl text-xs text-slate-500 leading-relaxed text-center">
+              <strong>Target:</strong> {KNOWN_TARGETS[aiTask].text}
+            </p>
+          )}
         </div>
       </Card>
 
-      {isAnalyzing && analyzingDdkIdx === null && (
-        <div className="flex items-center justify-center p-8">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div>
-          <span className="ml-3 text-slate-600 font-medium">AI is analyzing the speech sample...</span>
-        </div>
-      )}
+      {isAnalyzing && analyzingDdkIdx === null && renderAnalysisProgress('Analysing the speech sample...')}
 
-      {aiResult && (
+      {aiResult && !isAnalyzing && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <Card>
-              <h4 className="font-bold text-slate-700 mb-4">Intelligibility</h4>
+              <h4 className="font-bold text-slate-700 mb-4">Word Recognition</h4>
               <div className="flex items-end gap-2">
-                <span className="text-4xl font-black text-indigo-600">{aiResult.intelligibility || 'N/A'}</span>
+                <span className="text-4xl font-black text-indigo-600">
+                  {aiResult.intelligibility ? `${aiResult.intelligibility.percent}%` : 'N/A'}
+                </span>
               </div>
-              <p className="text-xs text-slate-500 mt-2">AI-estimated percentage</p>
+              <p className="text-xs text-slate-500 mt-2">
+                {aiResult.intelligibility
+                  ? `${aiResult.intelligibility.recognised}/${aiResult.intelligibility.total} target words recognised automatically. An objective proxy for intelligibility.`
+                  : 'Available for English Rainbow Passage and Counting 1-20, where the target words are known.'}
+              </p>
             </Card>
             <Card>
               <h4 className="font-bold text-slate-700 mb-4">Naturalness</h4>
               <div className="flex items-end gap-2">
-                <span className="text-4xl font-black text-indigo-600">{aiResult.naturalness || 'N/A'}/7</span>
+                <span className="text-4xl font-black text-indigo-600">{naturalnessScore}/7</span>
               </div>
-              <p className="text-xs text-slate-500 mt-2">1 (Unnatural) to 7 (Natural)</p>
+              <p className="text-xs text-slate-500 mt-2">Clinician rating below: 1 (unnatural) to 7 (natural)</p>
             </Card>
             <Card>
               <h4 className="font-bold text-slate-700 mb-4">Transcription</h4>
-              <p className="text-sm text-slate-600 line-clamp-3 italic">"{aiResult.transcription || 'No transcription available.'}"</p>
+              <p className="text-sm text-slate-600 line-clamp-4 italic">
+                {aiResult.transcription === null ? 'Not transcribed for phonation tasks.' : `"${aiResult.transcription || 'No speech recognised.'}"`}
+              </p>
             </Card>
           </div>
 
           <Card>
-            <h4 className="font-bold text-slate-700 mb-4">Acoustic & Perceptual Analysis</h4>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-12 gap-y-4">
-              {aiResult.acoustic_perceptual_analysis && Object.entries(aiResult.acoustic_perceptual_analysis).map(([key, value]) => (
-                <div key={key} className="flex flex-col">
-                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">{key}</span>
-                  <span className="text-sm text-slate-700">{value as string}</span>
-                </div>
-              ))}
-            </div>
+            <h4 className="font-bold text-slate-700 mb-2">Acoustic Measures: {aiResult.task}</h4>
+            {renderFindingsList(aiResult.findings)}
+            <div className="mt-4">{renderRecordingPlayback()}</div>
           </Card>
 
-          {aiResult.phonation_metrics && (
-            <Card>
-              <h4 className="font-bold text-slate-700 mb-4">Phonation Metrics</h4>
-              <div className="grid grid-cols-2 gap-6">
-                <div>
-                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Stability</span>
-                  <p className="text-sm text-slate-700">{aiResult.phonation_metrics.stability}</p>
-                </div>
-                <div>
-                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Duration</span>
-                  <p className="text-sm text-slate-700">{aiResult.phonation_metrics.duration}</p>
-                </div>
-              </div>
-            </Card>
-          )}
-
           <Card className="bg-slate-900 text-white">
-            <h4 className="font-bold text-indigo-300 mb-2">Clinical Summary</h4>
-            <p className="text-sm leading-relaxed">{aiResult.clinical_summary}</p>
+            <h4 className="font-bold text-indigo-300 mb-2">Summary</h4>
+            <p className="text-sm leading-relaxed">{aiResult.summary}</p>
           </Card>
         </div>
       )}
@@ -2437,6 +2437,9 @@ export default function App() {
           <div className="flex items-center justify-between mb-4">
             <p className="text-blue-800 text-sm italic">
               "Ask the patient to name the picture or repeat the word containing the target phoneme. Mark production quality for each position."
+              <span className="block not-italic text-xs mt-1 text-blue-700">
+                Tip: use the microphone button to record all three words. They are transcribed on this device to help you judge each position.
+              </span>
             </p>
             <div className="flex items-center gap-2">
               <label className="text-xs font-bold text-blue-700 uppercase">Language:</label>
@@ -2452,7 +2455,9 @@ export default function App() {
             </div>
           </div>
         </Card>
-        
+
+        {analyzingArticulationPhoneme && renderAnalysisProgress('Transcribing speech...')}
+
         <Card>
           <div className="overflow-x-auto">
             <table className="w-full text-left">
@@ -2462,7 +2467,7 @@ export default function App() {
                   <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-center">Initial</th>
                   <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-center">Medial</th>
                   <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-center">Final</th>
-                  <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-center">AI Record</th>
+                  <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-center">Record</th>
                   <th className="py-4 px-6 text-xs font-bold text-slate-400 uppercase tracking-widest text-right">Accuracy</th>
                 </tr>
               </thead>
@@ -2557,7 +2562,7 @@ export default function App() {
                         <td colSpan={6} className="py-2 px-6">
                           <div className="flex items-center gap-2 text-[10px] text-indigo-600 font-medium">
                             <Info size={12} />
-                            <span>AI Observation: {positions.notes}</span>
+                            <span>{positions.notes}</span>
                           </div>
                         </td>
                       </tr>
@@ -3951,7 +3956,7 @@ export default function App() {
                     <p className="text-xs text-indigo-600 font-bold">Percentage of Consonants Correct</p>
                   </div>
                   <div className="text-4xl font-black text-indigo-600 relative z-10">
-                    {aiResult?.pcc ? `${aiResult.pcc}%` : 'N/A'}
+                    {elicitationData.pcc ? `${elicitationData.pcc}%` : 'N/A'}
                   </div>
                 </div>
                 
@@ -4167,7 +4172,7 @@ export default function App() {
           />
           <SidebarItem 
             icon={Languages} 
-            label="AI Speech Analysis" 
+            label="Speech Analysis" 
             active={activeTab === 'ai'} 
             onClick={() => { setActiveTab('ai'); setIsSidebarOpen(false); }} 
           />

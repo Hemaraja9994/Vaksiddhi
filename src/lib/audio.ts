@@ -1,32 +1,21 @@
-// MediaRecorder produces WebM/Opus (Chrome, Edge), Ogg (Firefox) or MP4 (Safari),
-// not WAV. Gemini's supported audio formats don't reliably include those
-// containers, so recordings are decoded and re-encoded as 16 kHz mono 16-bit
-// WAV, which matches the rate Gemini processes speech at and keeps uploads small.
+// Audio helpers that need browser audio APIs (main thread only).
 
-const TARGET_SAMPLE_RATE = 16000;
-
-export async function blobToWavBase64(blob: Blob): Promise<string> {
-  const arrayBuffer = await blob.arrayBuffer();
-  const decodeCtx = new AudioContext();
-  let decoded: AudioBuffer;
-  try {
-    decoded = await decodeCtx.decodeAudioData(arrayBuffer);
-  } finally {
-    decodeCtx.close();
-  }
-
-  const length = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE));
-  const offline = new OfflineAudioContext(1, length, TARGET_SAMPLE_RATE);
+export async function resample(samples: Float32Array, fromRate: number, toRate: number): Promise<Float32Array> {
+  if (fromRate === toRate) return samples;
+  const length = Math.max(1, Math.ceil((samples.length * toRate) / fromRate));
+  const offline = new OfflineAudioContext(1, length, toRate);
+  const buffer = offline.createBuffer(1, samples.length, fromRate);
+  buffer.copyToChannel(samples, 0);
   const source = offline.createBufferSource();
-  source.buffer = decoded;
+  source.buffer = buffer;
   source.connect(offline.destination);
   source.start();
   const rendered = await offline.startRendering();
-
-  return arrayBufferToBase64(encodeWav(rendered.getChannelData(0), TARGET_SAMPLE_RATE));
+  return rendered.getChannelData(0).slice();
 }
 
-function encodeWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
+// 16-bit PCM WAV, for playback and download of recordings.
+export function encodeWav(samples: Float32Array, sampleRate: number): Blob {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   const writeString = (offset: number, value: string) => {
@@ -51,15 +40,5 @@ function encodeWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
     const s = Math.max(-1, Math.min(1, samples[i]));
     view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
-  return buffer;
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
+  return new Blob([buffer], { type: 'audio/wav' });
 }

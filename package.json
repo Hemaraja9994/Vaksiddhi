@@ -8,16 +8,15 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "dev:full": "vercel dev"
+    "test": "node --test \"tests/*.test.ts\""
   },
   "dependencies": {
-    "@google/genai": "^1.47.0",
+    "@huggingface/transformers": "^4.3.0",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
     "clsx": "^2.1.1",
     "firebase": "^12.11.0",
     "html2canvas": "^1.4.1",
-    "jose": "^6.2.12",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -37,6 +36,6 @@
   },
   "description": "VakSiddhi: Motor Speech Assessment Suite for Speech-Language Pathologists",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   }
 }
