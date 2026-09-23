@@ -3697,7 +3697,7 @@ export default function App() {
                 </div>
                 <p className="text-sm text-slate-600 leading-relaxed">
                   The profile indicates <span className="font-bold text-slate-800">{diagnosis.severity.toLowerCase()} {diagnosis.type.toLowerCase()}</span>. 
-                  The primary physiological deficit is in <span className="font-bold text-slate-800">{radarData[0].subject.toLowerCase()}</span>, 
+                  The primary physiological deficit is in <span className="font-bold text-slate-800">{lowestSubsystem.subject.toLowerCase()}</span>, 
                   which significantly impacts overall speech intelligibility and naturalness.
                 </p>
               </div>
@@ -3708,7 +3708,7 @@ export default function App() {
                   <span className="text-[10px] font-black uppercase tracking-widest">Therapeutic Focus</span>
                 </div>
                 <p className="text-sm text-amber-800 leading-relaxed italic">
-                  "Prioritize {radarData[0].subject.toLowerCase()} exercises to improve subsystem stability. Consider augmentative strategies if intelligibility falls below 50%."
+                  "Prioritize {lowestSubsystem.subject.toLowerCase()} exercises to improve subsystem stability. Consider augmentative strategies if intelligibility falls below 50%."
                 </p>
               </div>
             </div>
