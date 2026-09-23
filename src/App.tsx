@@ -4370,10 +4370,10 @@ export default function App() {
                       const scores = Object.values(fdaData[section]);
                       const average = scores.reduce((a, b) => a + b, 0) / scores.length;
                       const getSeverity = (avg: number) => {
-                        if (avg >= 3.5) return { label: 'Normal', color: 'text-green-600' };
-                        if (avg >= 2.5) return { label: 'Mild', color: 'text-blue-600' };
-                        if (avg >= 1.5) return { label: 'Moderate', color: 'text-amber-600' };
-                        if (avg >= 0.5) return { label: 'Severe', color: 'text-orange-600' };
+                        if (avg >= 3.8) return { label: 'Normal', color: 'text-green-600' };
+                        if (avg >= 3) return { label: 'Mild', color: 'text-blue-600' };
+                        if (avg >= 2) return { label: 'Moderate', color: 'text-amber-600' };
+                        if (avg >= 1) return { label: 'Severe', color: 'text-orange-600' };
                         return { label: 'Profound', color: 'text-red-600' };
                       };
                       const severity = getSeverity(average);
