@@ -68,7 +68,8 @@ import {
 import jsPDF from 'jspdf';
 import html2canvas from 'html2canvas';
 
-import { GoogleGenAI, Type as GenAIType } from "@google/genai";
+import { generateContent, GenAIType } from './services/gemini';
+import { blobToWavBase64 } from './lib/audio';
 import { 
   auth, 
   db, 
@@ -856,6 +857,10 @@ export default function App() {
   }, []);
 
   const startRecording = async (ddkIdx: number | null = null, articulationPhoneme: string | null = null) => {
+    if (!user) {
+      alert('Please sign in with Google to use AI speech analysis.');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mediaRecorder = new MediaRecorder(stream);
@@ -869,19 +874,23 @@ export default function App() {
       };
 
       mediaRecorder.onstop = async () => {
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/wav' });
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = async () => {
-          const base64Audio = (reader.result as string).split(',')[1];
-          if (ddkIdx !== null) {
-            await handleDdkAnalyze(base64Audio, ddkIdx);
-          } else if (articulationPhoneme !== null) {
-            await handleArticulationAnalyze(base64Audio, articulationPhoneme);
-          } else {
-            await handleAnalyze(base64Audio);
-          }
-        };
+        stream.getTracks().forEach(track => track.stop());
+        const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
+        let base64Audio: string;
+        try {
+          base64Audio = await blobToWavBase64(audioBlob);
+        } catch (err) {
+          console.error("Could not decode recording:", err);
+          alert("Could not process the recording. Please try recording again.");
+          return;
+        }
+        if (ddkIdx !== null) {
+          await handleDdkAnalyze(base64Audio, ddkIdx);
+        } else if (articulationPhoneme !== null) {
+          await handleArticulationAnalyze(base64Audio, articulationPhoneme);
+        } else {
+          await handleAnalyze(base64Audio);
+        }
       };
 
       mediaRecorder.start();
@@ -912,10 +921,9 @@ export default function App() {
     setIsAnalyzing(true);
     setAnalyzingArticulationPhoneme(phoneme);
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
       const stimuli = ARTICULATION_STIMULI[selectedLanguage][phoneme] || { initial: '-', medial: '-', final: '-' };
       
-      const response = await ai.models.generateContent({
+      const responseText = await generateContent({
         model: "gemini-3-flash-preview",
         contents: [
           {
@@ -952,7 +960,7 @@ export default function App() {
         }
       });
 
-      const result = JSON.parse(response.text);
+      const result = JSON.parse(responseText);
       setArticulationData(prev => ({
         ...prev,
         [phoneme]: {
@@ -964,6 +972,7 @@ export default function App() {
       }));
     } catch (err) {
       console.error("Articulation AI Analysis failed:", err);
+      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
     } finally {
       setIsAnalyzing(false);
       setAnalyzingArticulationPhoneme(null);
@@ -974,9 +983,8 @@ export default function App() {
     setIsAnalyzing(true);
     setAnalyzingDdkIdx(idx);
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
       const task = ddkData[idx].task;
-      const response = await ai.models.generateContent({
+      const responseText = await generateContent({
         model: "gemini-3-flash-preview",
         contents: [
           {
@@ -1002,7 +1010,7 @@ export default function App() {
         }
       });
 
-      const result = JSON.parse(response.text);
+      const result = JSON.parse(responseText);
       const newDdk = [...ddkData];
       newDdk[idx].count = result.count;
       newDdk[idx].seconds = result.seconds;
@@ -1010,6 +1018,7 @@ export default function App() {
       setDdkData(newDdk);
     } catch (err) {
       console.error("DDK AI Analysis failed:", err);
+      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
     } finally {
       setIsAnalyzing(false);
       setAnalyzingDdkIdx(null);
@@ -1019,8 +1028,7 @@ export default function App() {
   const handleAnalyze = async (base64Audio: string) => {
     setIsAnalyzing(true);
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
-      const response = await ai.models.generateContent({
+      const responseText = await generateContent({
         model: "gemini-3-flash-preview",
         contents: [
           {
@@ -1073,7 +1081,7 @@ export default function App() {
         }
       });
 
-      const result = JSON.parse(response.text);
+      const result = JSON.parse(responseText);
       setAiResult(result);
       
       // Update phonatory data if metrics are present
@@ -1099,6 +1107,7 @@ export default function App() {
 
     } catch (err) {
       console.error("AI Analysis failed:", err);
+      alert(err instanceof Error ? err.message : "AI analysis failed. Please try again.");
     } finally {
       setIsAnalyzing(false);
     }
